@@ -47,10 +47,10 @@ index 0000000..b477249
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioActivity.java b/app/src/main/java/se/lublin/mumla/radio/RadioActivity.java
 new file mode 100644
-index 0000000..cac64ea
+index 0000000..1f01d26
 --- /dev/null
 +++ b/app/src/main/java/se/lublin/mumla/radio/RadioActivity.java
-@@ -0,0 +1,668 @@
+@@ -0,0 +1,702 @@
 +package se.lublin.mumla.radio;
 +
 +import android.Manifest;
@@ -412,6 +412,7 @@ index 0000000..cac64ea
 +                "Servidor y usuario",
 +                active ? "Desconectar" : "Conectar",
 +                "Abrir al encender: " + (autostart ? "sí" : "no"),
++                "Probar luces",
 +                "Ajustes de Mumla"
 +        };
 +        new AlertDialog.Builder(this)
@@ -423,11 +424,44 @@ index 0000000..cac64ea
 +                        else connect();
 +                    } else if (which == 2) {
 +                        mPrefs.edit().putBoolean(BootReceiver.PREF_AUTOSTART, !autostart).apply();
++                    } else if (which == 3) {
++                        testLights();
 +                    } else {
 +                        startActivity(new Intent(this, MumlaActivity.class));
 +                    }
 +                })
 +                .show();
++    }
++
++    private void testLights() {
++        if (mRadio == null) return;
++        final RadioController radio = mRadio;
++        TextView state = text(16, Typeface.NORMAL);
++        state.setBackgroundColor(BG);
++        state.setPadding(dp(16), dp(12), dp(16), dp(4));
++        AlertDialog dialog = new AlertDialog.Builder(this)
++                .setView(state)
++                .setPositiveButton("Verde", null)
++                .setNegativeButton("Roja", null)
++                .setNeutralButton("Apagar", null)
++                .setOnDismissListener(d -> radio.testLed(RadioLed.OFF))
++                .create();
++        dialog.show();
++        // Set here so that the buttons do not close the dialog.
++        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
++                .setOnClickListener(v -> radio.testLed(RadioLed.GREEN));
++        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
++                .setOnClickListener(v -> radio.testLed(RadioLed.RED));
++        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
++                .setOnClickListener(v -> radio.testLed(RadioLed.OFF));
++        state.post(new Runnable() {
++            @Override
++            public void run() {
++                if (!dialog.isShowing()) return;
++                state.setText(radio.describeLed());
++                state.postDelayed(this, 500);
++            }
++        });
 +    }
 +
 +    private void saveServer(String host, int port, String user, String password) {
@@ -721,10 +755,10 @@ index 0000000..cac64ea
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioController.java b/app/src/main/java/se/lublin/mumla/radio/RadioController.java
 new file mode 100644
-index 0000000..94edebd
+index 0000000..ce3c4cc
 --- /dev/null
 +++ b/app/src/main/java/se/lublin/mumla/radio/RadioController.java
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,288 @@
 +package se.lublin.mumla.radio;
 +
 +import android.content.BroadcastReceiver;
@@ -776,6 +810,8 @@ index 0000000..94edebd
 +    private RadioLed mLed;
 +    private final Set<Integer> mSpeakers = new HashSet<>();
 +    private boolean mTransmitting;
++    private int mTxCount;
++    private int mRxCount;
 +    private final Runnable mUpdateLed = this::updateLed;
 +
 +    private final HumlaObserver mObserver = new HumlaObserver() {
@@ -786,9 +822,10 @@ index 0000000..94edebd
 +            if (user.getSession() == mService.HumlaSession().getSessionId()) {
 +                // Not set while muted by the server, so red always means being heard.
 +                mTransmitting = talking;
++                if (talking) mTxCount++;
 +                scheduleLed(0);
 +            } else if (talking) {
-+                mSpeakers.add(user.getSession());
++                if (mSpeakers.add(user.getSession())) mRxCount++;
 +                scheduleLed(0);
 +            } else if (mSpeakers.remove(user.getSession())) {
 +                scheduleLed(mSpeakers.isEmpty() && !mTransmitting ? RX_HOLD_MS : 0);
@@ -981,6 +1018,16 @@ index 0000000..94edebd
 +        tone(ToneGenerator.TONE_PROP_NACK, 300);
 +    }
 +
++    /** Forces the light, for the diagnosis screen. The next voice sets it back to normal. */
++    public void testLed(int color) {
++        mHandler.removeCallbacks(mUpdateLed);
++        mLed.set(color);
++    }
++
++    public String describeLed() {
++        return mLed.describe() + "\nVoces enviadas: " + mTxCount + "\nVoces recibidas: " + mRxCount;
++    }
++
 +    private void scheduleLed(long delay) {
 +        mHandler.removeCallbacks(mUpdateLed);
 +        if (delay == 0) updateLed();
@@ -1023,10 +1070,10 @@ index 0000000..751be13
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioLed.java b/app/src/main/java/se/lublin/mumla/radio/RadioLed.java
 new file mode 100644
-index 0000000..19eb77b
+index 0000000..f0bc14b
 --- /dev/null
 +++ b/app/src/main/java/se/lublin/mumla/radio/RadioLed.java
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,86 @@
 +package se.lublin.mumla.radio;
 +
 +import android.app.Notification;
@@ -1036,6 +1083,8 @@ index 0000000..19eb77b
 +import android.os.Build;
 +import android.os.Handler;
 +import android.os.Looper;
++import android.service.notification.StatusBarNotification;
++import android.util.Log;
 +
 +import se.lublin.mumla.R;
 +
@@ -1048,6 +1097,7 @@ index 0000000..19eb77b
 +    public static final int RED = 1;
 +    public static final int GREEN = 2;
 +
++    private static final String TAG = "MumlaLed";
 +    private static final String CHANNEL = "led_notification_channel";
 +    private static final int NOTIFICATION_ID = 50;
 +    /** Android drops notification updates that come too fast, so the last one is repeated. */
@@ -1063,12 +1113,11 @@ index 0000000..19eb77b
 +        mContext = context;
 +        mManager = context.getSystemService(NotificationManager.class);
 +        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-+            NotificationChannel channel = new NotificationChannel(CHANNEL, CHANNEL,
++            NotificationChannel channel = new NotificationChannel(CHANNEL, "led_notification",
 +                    NotificationManager.IMPORTANCE_DEFAULT);
 +            channel.enableLights(true);
 +            channel.enableVibration(false);
-+            channel.setSound(null, null);
-+            channel.setShowBadge(false);
++            // The sound stays at its default, as the firmware expects. It never plays it here.
 +            mManager.createNotificationChannel(channel);
 +        }
 +    }
@@ -1081,6 +1130,17 @@ index 0000000..19eb77b
 +        mHandler.postDelayed(mPost, REPEAT_MS);
 +    }
 +
++    /** @return what Android did with the last light command, for the diagnosis screen. */
++    public String describe() {
++        boolean active = false;
++        for (StatusBarNotification posted : mManager.getActiveNotifications()) {
++            if (posted.getId() == NOTIFICATION_ID) active = true;
++        }
++        return "Orden: " + (mColor == RED ? "roja" : mColor == GREEN ? "verde" : "apagada")
++                + "\nAvisos permitidos: " + (mManager.areNotificationsEnabled() ? "sí" : "no")
++                + "\nAviso activo: " + (active ? "sí" : "no");
++    }
++
 +    public void release() {
 +        mHandler.removeCallbacks(mPost);
 +        mColor = OFF;
@@ -1091,6 +1151,7 @@ index 0000000..19eb77b
 +    @SuppressWarnings("deprecation")
 +    private void post() {
 +        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
++        Log.i(TAG, "light " + mColor);
 +        mManager.notify(NOTIFICATION_ID, new Notification.Builder(mContext, CHANNEL)
 +                .setSmallIcon(R.drawable.ic_stat_notify)
 +                .setContentText("Luz de la radio")
