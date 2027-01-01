@@ -721,10 +721,10 @@ index 0000000..cac64ea
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioController.java b/app/src/main/java/se/lublin/mumla/radio/RadioController.java
 new file mode 100644
-index 0000000..531a572
+index 0000000..94edebd
 --- /dev/null
 +++ b/app/src/main/java/se/lublin/mumla/radio/RadioController.java
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,275 @@
 +package se.lublin.mumla.radio;
 +
 +import android.content.BroadcastReceiver;
@@ -742,10 +742,15 @@ index 0000000..531a572
 +import android.view.KeyEvent;
 +
 +import java.util.ArrayList;
++import java.util.HashSet;
 +import java.util.List;
++import java.util.Set;
 +
 +import se.lublin.humla.IHumlaSession;
 +import se.lublin.humla.model.IChannel;
++import se.lublin.humla.model.IUser;
++import se.lublin.humla.model.TalkState;
++import se.lublin.humla.util.HumlaObserver;
 +import se.lublin.mumla.service.IMumlaService;
 +
 +/**
@@ -755,6 +760,8 @@ index 0000000..531a572
 +public class RadioController extends BroadcastReceiver {
 +    private static final String TAG = RadioController.class.getName();
 +    private static final long JOIN_DELAY_MS = 800;
++    /** Keeps the green light steady through the short pauses in speech. */
++    private static final long RX_HOLD_MS = 400;
 +
 +    public interface Listener {
 +        void onRadioStateChanged();
@@ -766,6 +773,33 @@ index 0000000..531a572
 +    private final Runnable mJoinPending = this::joinPending;
 +    private ToneGenerator mTones;
 +    private MediaSession mSession;
++    private RadioLed mLed;
++    private final Set<Integer> mSpeakers = new HashSet<>();
++    private boolean mTransmitting;
++    private final Runnable mUpdateLed = this::updateLed;
++
++    private final HumlaObserver mObserver = new HumlaObserver() {
++        @Override
++        public void onUserTalkStateUpdated(IUser user) {
++            if (!mService.isConnected()) return;
++            boolean talking = user.getTalkState() != TalkState.PASSIVE;
++            if (user.getSession() == mService.HumlaSession().getSessionId()) {
++                // Not set while muted by the server, so red always means being heard.
++                mTransmitting = talking;
++                scheduleLed(0);
++            } else if (talking) {
++                mSpeakers.add(user.getSession());
++                scheduleLed(0);
++            } else if (mSpeakers.remove(user.getSession())) {
++                scheduleLed(mSpeakers.isEmpty() && !mTransmitting ? RX_HOLD_MS : 0);
++            }
++        }
++
++        @Override
++        public void onUserRemoved(IUser user, String reason) {
++            if (mSpeakers.remove(user.getSession())) scheduleLed(0);
++        }
++    };
 +    private Listener mListener;
 +    private boolean mPttHeld;
 +    private int mPendingChannel = -1;
@@ -782,6 +816,8 @@ index 0000000..531a572
 +        } else {
 +            mContext.registerReceiver(this, filter);
 +        }
++        mLed = new RadioLed(mContext);
++        mService.registerObserver(mObserver);
 +        // Android only ties the volume keys to the voices while one is playing. An active session
 +        // keeps them tied in the silences too, and with the screen off.
 +        mSession = new MediaSession(mContext, "MumlaRadio");
@@ -798,6 +834,9 @@ index 0000000..531a572
 +        mHandler.removeCallbacks(mJoinPending);
 +        mContext.unregisterReceiver(this);
 +        mSession.release();
++        mService.unregisterObserver(mObserver);
++        mHandler.removeCallbacks(mUpdateLed);
++        mLed.release();
 +        if (mTones != null) {
 +            mTones.release();
 +            mTones = null;
@@ -926,6 +965,9 @@ index 0000000..531a572
 +
 +    public void onConnectionLost() {
 +        mSession.setActive(false);
++        mSpeakers.clear();
++        mTransmitting = false;
++        scheduleLed(0);
 +        // Half duplex mutes the voices while talking. Undo it if the connection dropped then.
 +        mContext.getSystemService(AudioManager.class).adjustStreamVolume(
 +                AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
@@ -937,6 +979,17 @@ index 0000000..531a572
 +
 +    public void onDenied() {
 +        tone(ToneGenerator.TONE_PROP_NACK, 300);
++    }
++
++    private void scheduleLed(long delay) {
++        mHandler.removeCallbacks(mUpdateLed);
++        if (delay == 0) updateLed();
++        else mHandler.postDelayed(mUpdateLed, delay);
++    }
++
++    private void updateLed() {
++        mLed.set(mTransmitting ? RadioLed.RED
++                : mSpeakers.isEmpty() ? RadioLed.OFF : RadioLed.GREEN);
 +    }
 +
 +    private void tone(int type, int ms) {
@@ -966,6 +1019,84 @@ index 0000000..751be13
 +    public static final int KNOB_B = 293;
 +
 +    private RadioKeys() {
++    }
++}
+diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioLed.java b/app/src/main/java/se/lublin/mumla/radio/RadioLed.java
+new file mode 100644
+index 0000000..19eb77b
+--- /dev/null
++++ b/app/src/main/java/se/lublin/mumla/radio/RadioLed.java
+@@ -0,0 +1,72 @@
++package se.lublin.mumla.radio;
++
++import android.app.Notification;
++import android.app.NotificationChannel;
++import android.app.NotificationManager;
++import android.content.Context;
++import android.os.Build;
++import android.os.Handler;
++import android.os.Looper;
++
++import se.lublin.mumla.R;
++
++/**
++ * The radio's status LED. The P50 Pro firmware drives it from the light color of notifications in
++ * a channel with this exact name, with its own color codes instead of ARGB (seen in logcat).
++ */
++public class RadioLed {
++    public static final int OFF = 0;
++    public static final int RED = 1;
++    public static final int GREEN = 2;
++
++    private static final String CHANNEL = "led_notification_channel";
++    private static final int NOTIFICATION_ID = 50;
++    /** Android drops notification updates that come too fast, so the last one is repeated. */
++    private static final long REPEAT_MS = 1500;
++
++    private final Context mContext;
++    private final NotificationManager mManager;
++    private final Handler mHandler = new Handler(Looper.getMainLooper());
++    private final Runnable mPost = this::post;
++    private int mColor = OFF;
++
++    public RadioLed(Context context) {
++        mContext = context;
++        mManager = context.getSystemService(NotificationManager.class);
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            NotificationChannel channel = new NotificationChannel(CHANNEL, CHANNEL,
++                    NotificationManager.IMPORTANCE_DEFAULT);
++            channel.enableLights(true);
++            channel.enableVibration(false);
++            channel.setSound(null, null);
++            channel.setShowBadge(false);
++            mManager.createNotificationChannel(channel);
++        }
++    }
++
++    public void set(int color) {
++        if (color == mColor) return;
++        mColor = color;
++        post();
++        mHandler.removeCallbacks(mPost);
++        mHandler.postDelayed(mPost, REPEAT_MS);
++    }
++
++    public void release() {
++        mHandler.removeCallbacks(mPost);
++        mColor = OFF;
++        post();
++        mManager.cancel(NOTIFICATION_ID);
++    }
++
++    @SuppressWarnings("deprecation")
++    private void post() {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
++        mManager.notify(NOTIFICATION_ID, new Notification.Builder(mContext, CHANNEL)
++                .setSmallIcon(R.drawable.ic_stat_notify)
++                .setContentText("Luz de la radio")
++                .setShowWhen(false)
++                .setLights(mColor, 200, 500)
++                .build());
 +    }
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/radio/SetupServer.java b/app/src/main/java/se/lublin/mumla/radio/SetupServer.java
