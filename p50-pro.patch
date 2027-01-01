@@ -1,0 +1,1149 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index a0878b8..7ffcba1 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -97,6 +97,10 @@ android {
+             dimension "release"
+             applicationId "se.lublin.mumla.donation"
+         }
++        p50pro {
++            dimension "release"
++            applicationId "se.lublin.mumla.p50pro"
++        }
+         beta {
+             dimension "release"
+             applicationId "se.lublin.mumla.beta"
+diff --git a/app/src/main/java/se/lublin/mumla/radio/BootReceiver.java b/app/src/main/java/se/lublin/mumla/radio/BootReceiver.java
+new file mode 100644
+index 0000000..b477249
+--- /dev/null
++++ b/app/src/main/java/se/lublin/mumla/radio/BootReceiver.java
+@@ -0,0 +1,26 @@
++package se.lublin.mumla.radio;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++
++import androidx.preference.PreferenceManager;
++
++/**
++ * Opens the radio screen after boot. The connection is made from that screen and not from here,
++ * because Android denies the microphone to a service started from the background. Opening it needs
++ * the "display over other apps" permission.
++ */
++public class BootReceiver extends BroadcastReceiver {
++    public static final String PREF_AUTOSTART = "radioAutostart";
++
++    @Override
++    public void onReceive(Context context, Intent intent) {
++        if (Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())
++                && PreferenceManager.getDefaultSharedPreferences(context)
++                .getBoolean(PREF_AUTOSTART, true)) {
++            context.startActivity(new Intent(context, RadioActivity.class)
++                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++        }
++    }
++}
+diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioActivity.java b/app/src/main/java/se/lublin/mumla/radio/RadioActivity.java
+new file mode 100644
+index 0000000..d8e7123
+--- /dev/null
++++ b/app/src/main/java/se/lublin/mumla/radio/RadioActivity.java
+@@ -0,0 +1,605 @@
++package se.lublin.mumla.radio;
++
++import android.Manifest;
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.ComponentName;
++import android.content.Context;
++import android.content.Intent;
++import android.content.ServiceConnection;
++import android.content.SharedPreferences;
++import android.content.pm.PackageManager;
++import android.graphics.Color;
++import android.graphics.Typeface;
++import android.media.AudioManager;
++import android.os.Bundle;
++import android.os.IBinder;
++import android.text.InputType;
++import android.text.TextUtils;
++import android.view.Gravity;
++import android.view.KeyEvent;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.ArrayAdapter;
++import android.widget.EditText;
++import android.widget.FrameLayout;
++import android.widget.LinearLayout;
++import android.widget.ListView;
++import android.widget.ScrollView;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import androidx.preference.PreferenceManager;
++
++import java.security.KeyStore;
++import java.security.MessageDigest;
++import java.security.cert.X509Certificate;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++
++import se.lublin.humla.Constants;
++import se.lublin.humla.HumlaService;
++import se.lublin.humla.IHumlaSession;
++import se.lublin.humla.model.IChannel;
++import se.lublin.humla.model.IUser;
++import se.lublin.humla.model.Server;
++import se.lublin.humla.model.TalkState;
++import se.lublin.humla.util.HumlaException;
++import se.lublin.humla.util.HumlaObserver;
++import se.lublin.mumla.Settings;
++import se.lublin.mumla.app.MumlaActivity;
++import se.lublin.mumla.app.ServerConnectTask;
++import se.lublin.mumla.db.MumlaDatabase;
++import se.lublin.mumla.db.MumlaSQLiteDatabase;
++import se.lublin.mumla.service.MumlaService;
++import se.lublin.mumla.util.MumlaTrustStore;
++
++/** Main screen for a 240x320 radio without a touchscreen. */
++public class RadioActivity extends Activity implements RadioController.Listener {
++    private static final int REQUEST_MIC = 1;
++    private static final String PREF_SERVER = "radioServerId";
++    private static final String PREF_SETUP = "radioDefaultsApplied";
++
++    private static final int BG = Color.BLACK;
++    private static final int BAR = Color.rgb(20, 50, 90);
++    private static final int GREEN = Color.rgb(0, 110, 50);
++    private static final int RED = Color.rgb(165, 20, 20);
++
++    private SharedPreferences mPrefs;
++    private MumlaDatabase mDatabase;
++    private MumlaService mService;
++    private RadioController mRadio;
++    private boolean mBound;
++    private boolean mConnectAfterDisconnect;
++    private boolean mStoppedByUser;
++    private String mError;
++    private AlertDialog mCertificateDialog;
++
++    private TextView mTitle;
++    private TextView mStatus;
++    private TextView mPicker;
++    private ListView mList;
++    private UserAdapter mAdapter;
++    private final Runnable mRefresh = this::refresh;
++
++    private final ServiceConnection mConnection = new ServiceConnection() {
++        @Override
++        public void onServiceConnected(ComponentName name, IBinder binder) {
++            mService = (MumlaService) ((MumlaService.MumlaBinder) binder).getService();
++            mRadio = mService.getRadioController();
++            mRadio.setListener(RadioActivity.this);
++            mService.registerObserver(mObserver);
++            mService.setSuppressNotifications(true);
++            if (!mStoppedByUser
++                    && mService.getConnectionState() == HumlaService.ConnectionState.DISCONNECTED) {
++                connect();
++            }
++            scheduleRefresh();
++        }
++
++        @Override
++        public void onServiceDisconnected(ComponentName name) {
++            mService = null;
++            mRadio = null;
++        }
++    };
++
++    private final HumlaObserver mObserver = new HumlaObserver() {
++        @Override
++        public void onConnected() {
++            mError = null;
++            scheduleRefresh();
++        }
++
++        @Override
++        public void onConnecting() {
++            scheduleRefresh();
++        }
++
++        @Override
++        public void onDisconnected(HumlaException e) {
++            mError = e == null ? null : e.getMessage();
++            if (mConnectAfterDisconnect) {
++                mConnectAfterDisconnect = false;
++                connect();
++            }
++            scheduleRefresh();
++        }
++
++        @Override
++        public void onTLSHandshakeFailed(X509Certificate[] chain) {
++            if (chain.length > 0) askToTrust(chain[0]);
++        }
++
++        @Override
++        public void onPermissionDenied(String reason) {
++            Toast.makeText(RadioActivity.this, "Sin permiso: " + reason, Toast.LENGTH_LONG).show();
++        }
++
++        @Override
++        public void onUserConnected(IUser user) {
++            scheduleRefresh();
++        }
++
++        @Override
++        public void onUserStateUpdated(IUser user) {
++            scheduleRefresh();
++        }
++
++        @Override
++        public void onUserTalkStateUpdated(IUser user) {
++            scheduleRefresh();
++        }
++
++        @Override
++        public void onUserJoinedChannel(IUser user, IChannel newChannel, IChannel oldChannel) {
++            scheduleRefresh();
++        }
++
++        @Override
++        public void onUserRemoved(IUser user, String reason) {
++            scheduleRefresh();
++        }
++
++        @Override
++        public void onChannelStateUpdated(IChannel channel) {
++            scheduleRefresh();
++        }
++    };
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        mPrefs = PreferenceManager.getDefaultSharedPreferences(this);
++        if (!mPrefs.getBoolean(PREF_SETUP, false)) {
++            mPrefs.edit()
++                    .putString(Settings.PREF_INPUT_METHOD, Settings.ARRAY_INPUT_METHOD_PTT)
++                    .putBoolean(Settings.PREF_HALF_DUPLEX, true)
++                    .putBoolean(PREF_SETUP, true)
++                    .apply();
++        }
++        mDatabase = new MumlaSQLiteDatabase(this);
++        mDatabase.open();
++        setVolumeControlStream(AudioManager.STREAM_MUSIC);
++        buildViews();
++        refresh();
++        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
++                != PackageManager.PERMISSION_GRANTED) {
++            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_MIC);
++        } else if (getServer() == null) {
++            editServer();
++        }
++    }
++
++    @Override
++    protected void onStart() {
++        super.onStart();
++        mBound = bindService(new Intent(this, MumlaService.class), mConnection,
++                Context.BIND_AUTO_CREATE);
++    }
++
++    @Override
++    protected void onStop() {
++        if (mService != null) {
++            mRadio.setListener(null);
++            mService.unregisterObserver(mObserver);
++            mService.setSuppressNotifications(false);
++            mService = null;
++            mRadio = null;
++        }
++        if (mBound) {
++            unbindService(mConnection);
++            mBound = false;
++        }
++        super.onStop();
++    }
++
++    @Override
++    protected void onDestroy() {
++        mTitle.removeCallbacks(mRefresh);
++        if (mCertificateDialog != null) mCertificateDialog.dismiss();
++        mDatabase.close();
++        super.onDestroy();
++    }
++
++    @Override
++    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
++        super.onRequestPermissionsResult(code, permissions, results);
++        if (code != REQUEST_MIC) return;
++        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
++            if (getServer() == null) editServer();
++            else connect();
++        } else {
++            mError = "Falta el permiso del micrófono";
++            refresh();
++        }
++    }
++
++    // Connection
++
++    private Server getServer() {
++        List<Server> servers = mDatabase.getServers();
++        if (servers.isEmpty()) return null;
++        long id = mPrefs.getLong(PREF_SERVER, -1);
++        for (Server server : servers) {
++            if (server.getId() == id) return server;
++        }
++        return servers.get(0);
++    }
++
++    private void connect() {
++        Server server = getServer();
++        if (server == null || mService == null
++                || checkSelfPermission(Manifest.permission.RECORD_AUDIO)
++                != PackageManager.PERMISSION_GRANTED) {
++            return;
++        }
++        HumlaService.ConnectionState state = mService.getConnectionState();
++        if (state == HumlaService.ConnectionState.CONNECTING
++                || state == HumlaService.ConnectionState.CONNECTED) {
++            mConnectAfterDisconnect = true;
++            mService.disconnect();
++            return;
++        }
++        if (mService.isReconnecting()) mService.cancelReconnect();
++        mStoppedByUser = false;
++        mError = null;
++        new ServerConnectTask(getApplicationContext(), mDatabase).execute(server);
++    }
++
++    private void disconnect() {
++        mStoppedByUser = true;
++        if (mService == null) return;
++        if (mService.isReconnecting()) mService.cancelReconnect();
++        mService.disconnect();
++        scheduleRefresh();
++    }
++
++    private void askToTrust(X509Certificate certificate) {
++        if (mCertificateDialog != null && mCertificateDialog.isShowing()) return;
++        final String host = mService.getTargetServer().getHost();
++        String print;
++        try {
++            byte[] digest = MessageDigest.getInstance("SHA-256").digest(certificate.getEncoded());
++            StringBuilder hex = new StringBuilder();
++            for (byte b : digest) hex.append(String.format(Locale.ROOT, "%02x ", b));
++            print = hex.toString().trim();
++        } catch (Exception e) {
++            print = e.toString();
++        }
++        mCertificateDialog = new AlertDialog.Builder(this)
++                .setTitle("Certificado no verificado")
++                .setMessage("Servidor: " + host + "\n\nHuella SHA-256:\n" + print
++                        + "\n\nAcéptalo solo si es tu servidor.")
++                .setPositiveButton("Aceptar", (dialog, which) -> {
++                    try {
++                        KeyStore store = MumlaTrustStore.getTrustStore(this);
++                        store.setCertificateEntry(host, certificate);
++                        MumlaTrustStore.saveTrustStore(this, store);
++                        connect();
++                    } catch (Exception e) {
++                        Toast.makeText(this, "No se pudo guardar: " + e, Toast.LENGTH_LONG).show();
++                    }
++                })
++                .setNegativeButton("Cancelar", (dialog, which) -> disconnect())
++                .show();
++    }
++
++    // Keys
++
++    @Override
++    public boolean dispatchKeyEvent(KeyEvent event) {
++        int key = event.getKeyCode();
++        // The service gets these three as broadcasts, so acting here too would count them twice.
++        if (key == RadioKeys.PTT || key == RadioKeys.KNOB_A || key == RadioKeys.KNOB_B) {
++            return true;
++        }
++        boolean first = event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0;
++        if (key == KeyEvent.KEYCODE_MENU || key == KeyEvent.KEYCODE_STAR) {
++            if (first) showMenu();
++            return true;
++        }
++        if (key >= KeyEvent.KEYCODE_1 && key <= KeyEvent.KEYCODE_9) {
++            if (first && mRadio != null) mRadio.jumpTo(key - KeyEvent.KEYCODE_1);
++            return true;
++        }
++        if ((key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER)
++                && mService != null && !mService.isConnected()) {
++            if (first) {
++                if (getServer() == null) editServer();
++                else connect();
++            }
++            return true;
++        }
++        return super.dispatchKeyEvent(event);
++    }
++
++    private void showMenu() {
++        boolean active = mService != null
++                && (mService.isConnected() || mService.isReconnecting()
++                || mService.getConnectionState() == HumlaService.ConnectionState.CONNECTING);
++        boolean autostart = mPrefs.getBoolean(BootReceiver.PREF_AUTOSTART, true);
++        String[] items = {
++                "Servidor y usuario",
++                active ? "Desconectar" : "Conectar",
++                "Abrir al encender: " + (autostart ? "sí" : "no"),
++                "Ajustes de Mumla"
++        };
++        new AlertDialog.Builder(this)
++                .setItems(items, (dialog, which) -> {
++                    if (which == 0) {
++                        editServer();
++                    } else if (which == 1) {
++                        if (active) disconnect();
++                        else connect();
++                    } else if (which == 2) {
++                        mPrefs.edit().putBoolean(BootReceiver.PREF_AUTOSTART, !autostart).apply();
++                    } else {
++                        startActivity(new Intent(this, MumlaActivity.class));
++                    }
++                })
++                .show();
++    }
++
++    private void editServer() {
++        final Server old = getServer();
++        LinearLayout form = new LinearLayout(this);
++        form.setOrientation(LinearLayout.VERTICAL);
++        form.setPadding(dp(16), dp(4), dp(16), 0);
++        int text = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
++        final EditText host = field(form, "Servidor", text | InputType.TYPE_TEXT_VARIATION_URI,
++                old == null ? "" : old.getHost());
++        final EditText port = field(form, "Puerto", InputType.TYPE_CLASS_NUMBER,
++                String.valueOf(old == null || old.getPort() == 0
++                        ? Constants.DEFAULT_PORT : old.getPort()));
++        final EditText user = field(form, "Usuario", text, old == null ? "" : old.getUsername());
++        final EditText password = field(form, "Contraseña",
++                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD,
++                old == null ? "" : old.getPassword());
++        ScrollView scroll = new ScrollView(this);
++        scroll.addView(form);
++
++        final AlertDialog dialog = new AlertDialog.Builder(this)
++                .setTitle("Servidor")
++                .setView(scroll)
++                .setPositiveButton("Guardar", null)
++                .setNegativeButton("Cancelar", null)
++                .show();
++        // Set here so that a mistake does not close the form.
++        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
++            String hostText = host.getText().toString().trim();
++            String userText = user.getText().toString().trim();
++            int portNumber;
++            try {
++                portNumber = Integer.parseInt(port.getText().toString().trim());
++            } catch (NumberFormatException e) {
++                portNumber = -1;
++            }
++            if (hostText.isEmpty()) {
++                host.setError("Falta el servidor");
++                host.requestFocus();
++            } else if (portNumber < 1 || portNumber > 65535) {
++                port.setError("Puerto no válido");
++                port.requestFocus();
++            } else if (userText.isEmpty()) {
++                user.setError("Falta el usuario");
++                user.requestFocus();
++            } else {
++                Server server = new Server(old == null ? -1 : old.getId(), hostText, hostText,
++                        portNumber, userText, password.getText().toString());
++                if (old == null) mDatabase.addServer(server);
++                else mDatabase.updateServer(server);
++                mPrefs.edit().putLong(PREF_SERVER, server.getId()).apply();
++                dialog.dismiss();
++                connect();
++            }
++        });
++    }
++
++    private EditText field(LinearLayout form, String label, int type, String value) {
++        TextView title = new TextView(this);
++        title.setText(label);
++        form.addView(title);
++        EditText edit = new EditText(this);
++        edit.setInputType(type);
++        edit.setSingleLine(true);
++        if ((type & InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_PASSWORD) {
++            // setSingleLine replaces the transformation that hides the password.
++            edit.setTransformationMethod(
++                    android.text.method.PasswordTransformationMethod.getInstance());
++        }
++        edit.setContentDescription(label);
++        edit.setText(value);
++        form.addView(edit);
++        return edit;
++    }
++
++    // Screen
++
++    private void buildViews() {
++        LinearLayout column = new LinearLayout(this);
++        column.setOrientation(LinearLayout.VERTICAL);
++
++        mTitle = text(24, Typeface.BOLD);
++        mTitle.setBackgroundColor(BAR);
++        mTitle.setPadding(dp(10), dp(8), dp(10), dp(8));
++        mTitle.setSingleLine(true);
++        mTitle.setEllipsize(TextUtils.TruncateAt.END);
++        column.addView(mTitle);
++
++        mAdapter = new UserAdapter(this);
++        mList = new ListView(this);
++        mList.setAdapter(mAdapter);
++        column.addView(mList, new LinearLayout.LayoutParams(
++                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
++
++        mStatus = text(18, Typeface.BOLD);
++        mStatus.setGravity(Gravity.CENTER);
++        mStatus.setPadding(dp(8), dp(8), dp(8), dp(8));
++        mStatus.setMaxLines(3);
++        column.addView(mStatus);
++
++        mPicker = text(34, Typeface.BOLD);
++        mPicker.setGravity(Gravity.CENTER);
++        mPicker.setBackgroundColor(BAR);
++        mPicker.setPadding(dp(12), 0, dp(12), 0);
++        mPicker.setVisibility(View.GONE);
++
++        FrameLayout root = new FrameLayout(this);
++        root.setBackgroundColor(BG);
++        root.addView(column);
++        root.addView(mPicker);
++        setContentView(root);
++    }
++
++    private TextView text(int sp, int style) {
++        TextView view = new TextView(this);
++        view.setTextSize(sp);
++        view.setTextColor(Color.WHITE);
++        view.setTypeface(Typeface.DEFAULT, style);
++        return view;
++    }
++
++    private int dp(int value) {
++        return Math.round(value * getResources().getDisplayMetrics().density);
++    }
++
++    @Override
++    public void onRadioStateChanged() {
++        scheduleRefresh();
++    }
++
++    /** Joins bursts of events, such as the user list on connecting, in one redraw. */
++    private void scheduleRefresh() {
++        mTitle.removeCallbacks(mRefresh);
++        mTitle.postDelayed(mRefresh, 30);
++    }
++
++    private void refresh() {
++        List<Row> rows = new ArrayList<>();
++        IChannel channel = null;
++        IHumlaSession session = null;
++        if (mService != null && mService.isConnected()) {
++            session = mService.HumlaSession();
++            channel = session.getSessionChannel();
++        }
++        if (channel == null) {
++            mPicker.setVisibility(View.GONE);
++            mTitle.setText("Mumla P50 Pro");
++            showOffline();
++        } else {
++            int self = session.getSessionId();
++            boolean canTalk = true;
++            for (IUser user : new ArrayList<IUser>(channel.getUsers())) {
++                boolean me = user.getSession() == self;
++                boolean silent = user.isMuted() || user.isSelfMuted() || user.isSuppressed();
++                if (me) canTalk = !silent;
++                Row row = new Row(user.getName() + (me ? " (tú)" : ""),
++                        user.getTalkState() != TalkState.PASSIVE, silent);
++                if (row.talking) rows.add(0, row);
++                else rows.add(row);
++            }
++            mTitle.setText(channel.getName() + "  (" + rows.size() + ")");
++            if (mRadio.isPttHeld()) {
++                status(canTalk ? "HABLANDO" : "SILENCIADO: no te oyen", canTalk ? RED : BAR);
++            } else {
++                status("Conectado", BG);
++            }
++            showPicker();
++        }
++        mAdapter.setRows(rows);
++    }
++
++    private void showOffline() {
++        if (mService != null && mService.isReconnecting()) {
++            status("Sin conexión. Reintentando…", RED);
++        } else if (mService != null && mService.getConnectionState()
++                == HumlaService.ConnectionState.CONNECTING) {
++            status("Conectando…", BAR);
++        } else if (getServer() == null) {
++            status("Pulsa OK para poner el servidor", BAR);
++        } else {
++            status((mError == null ? "Desconectado" : mError) + "\nOK: conectar", RED);
++        }
++    }
++
++    private void showPicker() {
++        int pending = mRadio.getPendingChannelId();
++        IChannel target = pending == -1 ? null : mService.HumlaSession().getChannel(pending);
++        if (target == null) {
++            mPicker.setVisibility(View.GONE);
++            return;
++        }
++        List<IChannel> channels = mRadio.getChannels();
++        mPicker.setText(target.getName() + "\n"
++                + (RadioController.indexOf(channels, pending) + 1) + "/" + channels.size());
++        mPicker.setVisibility(View.VISIBLE);
++    }
++
++    private void status(String message, int color) {
++        mStatus.setText(message);
++        mStatus.setBackgroundColor(color);
++    }
++
++    private static final class Row {
++        final String name;
++        final boolean talking;
++        final boolean silent;
++
++        Row(String name, boolean talking, boolean silent) {
++            this.name = name;
++            this.talking = talking;
++            this.silent = silent;
++        }
++    }
++
++    private final class UserAdapter extends ArrayAdapter<Row> {
++        UserAdapter(Context context) {
++            super(context, 0);
++        }
++
++        void setRows(List<Row> rows) {
++            setNotifyOnChange(false);
++            clear();
++            addAll(rows);
++            notifyDataSetChanged();
++        }
++
++        @Override
++        public View getView(int position, View convertView, ViewGroup parent) {
++            TextView view = (TextView) convertView;
++            if (view == null) {
++                view = text(22, Typeface.NORMAL);
++                view.setPadding(dp(10), dp(6), dp(10), dp(6));
++                view.setSingleLine(true);
++                view.setEllipsize(TextUtils.TruncateAt.END);
++            }
++            Row row = getItem(position);
++            view.setText((row.talking ? "▶ " : row.silent ? "✕ " : "") + row.name);
++            view.setTextColor(row.silent && !row.talking ? Color.LTGRAY : Color.WHITE);
++            view.setBackgroundColor(row.talking ? GREEN : Color.TRANSPARENT);
++            return view;
++        }
++    }
++}
+diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioController.java b/app/src/main/java/se/lublin/mumla/radio/RadioController.java
+new file mode 100644
+index 0000000..b20bc8d
+--- /dev/null
++++ b/app/src/main/java/se/lublin/mumla/radio/RadioController.java
+@@ -0,0 +1,208 @@
++package se.lublin.mumla.radio;
++
++import android.content.BroadcastReceiver;
++import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
++import android.media.AudioManager;
++import android.media.ToneGenerator;
++import android.os.Build;
++import android.os.Handler;
++import android.os.Looper;
++import android.util.Log;
++import android.view.KeyEvent;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import se.lublin.humla.IHumlaSession;
++import se.lublin.humla.model.IChannel;
++import se.lublin.mumla.service.IMumlaService;
++
++/**
++ * Handles the radio's PTT key and channel knob. Lives in the service, so that it also works with
++ * the screen off. All methods run on the main thread.
++ */
++public class RadioController extends BroadcastReceiver {
++    private static final String TAG = RadioController.class.getName();
++    private static final long JOIN_DELAY_MS = 800;
++
++    public interface Listener {
++        void onRadioStateChanged();
++    }
++
++    private final Context mContext;
++    private final IMumlaService mService;
++    private final Handler mHandler = new Handler(Looper.getMainLooper());
++    private final Runnable mJoinPending = this::joinPending;
++    private ToneGenerator mTones;
++    private Listener mListener;
++    private boolean mPttHeld;
++    private int mPendingChannel = -1;
++
++    public RadioController(Context context, IMumlaService service) {
++        mContext = context;
++        mService = service;
++    }
++
++    public void start() {
++        IntentFilter filter = new IntentFilter(RadioKeys.ACTION_KEY);
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            mContext.registerReceiver(this, filter, Context.RECEIVER_EXPORTED);
++        } else {
++            mContext.registerReceiver(this, filter);
++        }
++        try {
++            mTones = new ToneGenerator(AudioManager.STREAM_MUSIC, 80);
++        } catch (RuntimeException e) {
++            Log.w(TAG, "No tone generator: " + e);
++        }
++    }
++
++    public void stop() {
++        mHandler.removeCallbacks(mJoinPending);
++        mContext.unregisterReceiver(this);
++        if (mTones != null) {
++            mTones.release();
++            mTones = null;
++        }
++    }
++
++    public void setListener(Listener listener) {
++        mListener = listener;
++    }
++
++    @Override
++    public void onReceive(Context context, Intent intent) {
++        if (!RadioKeys.ACTION_KEY.equals(intent.getAction())) return;
++        int key = intent.getIntExtra(RadioKeys.EXTRA_KEYCODE, -1);
++        int action = intent.getIntExtra(RadioKeys.EXTRA_ACTION, -1);
++        if (key == RadioKeys.PTT) {
++            if (action == KeyEvent.ACTION_DOWN) pttDown();
++            else if (action == KeyEvent.ACTION_UP) pttUp();
++        } else if (key == RadioKeys.KNOB_A) {
++            stepChannel(1);
++        } else if (key == RadioKeys.KNOB_B) {
++            stepChannel(-1);
++        }
++    }
++
++    private void pttDown() {
++        if (mPttHeld) return;
++        mPttHeld = true;
++        if (!mService.isConnected()) {
++            tone(ToneGenerator.TONE_PROP_NACK, 300);
++            return;
++        }
++        if (mPendingChannel != -1) {
++            // Never talk in the old channel while another one is on screen.
++            mHandler.removeCallbacks(mJoinPending);
++            mPendingChannel = -1;
++        }
++        tone(ToneGenerator.TONE_PROP_BEEP, 60);
++        mService.onTalkKeyDown();
++        changed();
++    }
++
++    private void pttUp() {
++        mPttHeld = false;
++        mService.onTalkKeyUp();
++        changed();
++    }
++
++    public boolean isPttHeld() {
++        return mPttHeld;
++    }
++
++    /** Selects the next or previous channel. It is joined once the knob has been still. */
++    public void stepChannel(int step) {
++        if (mPttHeld) return;
++        List<IChannel> channels = getChannels();
++        if (channels.isEmpty()) return;
++        int from = mPendingChannel != -1 ? mPendingChannel : getCurrentChannelId();
++        int index = indexOf(channels, from);
++        select(channels.get(Math.floorMod(index + step, channels.size())).getId());
++    }
++
++    /** Selects a channel by its position in the list, starting from 0. */
++    public void jumpTo(int index) {
++        List<IChannel> channels = getChannels();
++        if (!mPttHeld && index >= 0 && index < channels.size()) {
++            select(channels.get(index).getId());
++        }
++    }
++
++    private void select(int channelId) {
++        mPendingChannel = channelId;
++        mHandler.removeCallbacks(mJoinPending);
++        mHandler.postDelayed(mJoinPending, JOIN_DELAY_MS);
++        changed();
++    }
++
++    private void joinPending() {
++        int target = mPendingChannel;
++        mPendingChannel = -1;
++        if (target != -1 && mService.isConnected() && target != getCurrentChannelId()) {
++            IHumlaSession session = mService.HumlaSession();
++            if (session.getChannel(target) != null) session.joinChannel(target);
++        }
++        changed();
++    }
++
++    /** @return the channel selected with the knob but not joined yet, or -1. */
++    public int getPendingChannelId() {
++        return mPendingChannel;
++    }
++
++    public int getCurrentChannelId() {
++        if (!mService.isConnected()) return -1;
++        IChannel channel = mService.HumlaSession().getSessionChannel();
++        return channel == null ? -1 : channel.getId();
++    }
++
++    /** @return every channel in the server, in the order of its tree. */
++    public List<IChannel> getChannels() {
++        List<IChannel> out = new ArrayList<>();
++        if (mService.isConnected()) addTree(mService.HumlaSession().getRootChannel(), out);
++        return out;
++    }
++
++    private static void addTree(IChannel channel, List<IChannel> out) {
++        if (channel == null) return;
++        out.add(channel);
++        for (IChannel child : new ArrayList<IChannel>(channel.getSubchannels())) {
++            addTree(child, out);
++        }
++    }
++
++    public static int indexOf(List<IChannel> channels, int id) {
++        for (int i = 0; i < channels.size(); i++) {
++            if (channels.get(i).getId() == id) return i;
++        }
++        return 0;
++    }
++
++    public void onConnected() {
++        tone(ToneGenerator.TONE_PROP_ACK, 200);
++        changed();
++    }
++
++    public void onConnectionLost() {
++        mPendingChannel = -1;
++        mHandler.removeCallbacks(mJoinPending);
++        tone(ToneGenerator.TONE_PROP_NACK, 400);
++        changed();
++    }
++
++    public void onDenied() {
++        tone(ToneGenerator.TONE_PROP_NACK, 300);
++    }
++
++    private void tone(int type, int ms) {
++        if (mTones != null) mTones.startTone(type, ms);
++    }
++
++    private void changed() {
++        if (mListener != null) mListener.onRadioStateChanged();
++    }
++}
+diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioKeys.java b/app/src/main/java/se/lublin/mumla/radio/RadioKeys.java
+new file mode 100644
+index 0000000..751be13
+--- /dev/null
++++ b/app/src/main/java/se/lublin/mumla/radio/RadioKeys.java
+@@ -0,0 +1,15 @@
++package se.lublin.mumla.radio;
++
++/** Key codes and broadcast used by the Hytera P50 Pro firmware (observed with dumpsys). */
++public final class RadioKeys {
++    public static final String ACTION_KEY = "com.meigsmart.meigkeyaccessibility.onkeyevent";
++    public static final String EXTRA_ACTION = "action";
++    public static final String EXTRA_KEYCODE = "keycode";
++
++    public static final int PTT = 142;
++    public static final int KNOB_A = 292;
++    public static final int KNOB_B = 293;
++
++    private RadioKeys() {
++    }
++}
+diff --git a/app/src/main/java/se/lublin/mumla/service/MumlaConnectionNotification.java b/app/src/main/java/se/lublin/mumla/service/MumlaConnectionNotification.java
+index 037f80b..deda768 100644
+--- a/app/src/main/java/se/lublin/mumla/service/MumlaConnectionNotification.java
++++ b/app/src/main/java/se/lublin/mumla/service/MumlaConnectionNotification.java
+@@ -35,9 +35,11 @@ import android.os.Build;
+ 
+ import androidx.core.app.NotificationCompat;
+ 
++import se.lublin.mumla.BuildConfig;
+ import se.lublin.mumla.R;
+ import se.lublin.mumla.app.DrawerAdapter;
+ import se.lublin.mumla.app.MumlaActivity;
++import se.lublin.mumla.radio.RadioActivity;
+ 
+ /**
+  * Wrapper to create Mumla notifications.
+@@ -176,7 +178,8 @@ public class MumlaConnectionNotification {
+                             overlayIntent, FLAG_CANCEL_CURRENT | FLAG_IMMUTABLE));
+         }
+ 
+-        Intent channelListIntent = new Intent(mService, MumlaActivity.class);
++        Intent channelListIntent = new Intent(mService, "p50pro".equals(BuildConfig.FLAVOR)
++                ? RadioActivity.class : MumlaActivity.class);
+         channelListIntent.putExtra(MumlaActivity.EXTRA_DRAWER_FRAGMENT, DrawerAdapter.ITEM_SERVER);
+         // FLAG_CANCEL_CURRENT ensures that the extra always gets sent.
+         PendingIntent pendingIntent = PendingIntent.getActivity(mService, 0,
+diff --git a/app/src/main/java/se/lublin/mumla/service/MumlaService.java b/app/src/main/java/se/lublin/mumla/service/MumlaService.java
+index 13ac0cd..adc5c25 100644
+--- a/app/src/main/java/se/lublin/mumla/service/MumlaService.java
++++ b/app/src/main/java/se/lublin/mumla/service/MumlaService.java
+@@ -51,8 +51,10 @@ import se.lublin.humla.model.Message;
+ import se.lublin.humla.model.TalkState;
+ import se.lublin.humla.util.HumlaException;
+ import se.lublin.humla.util.HumlaObserver;
++import se.lublin.mumla.BuildConfig;
+ import se.lublin.mumla.R;
+ import se.lublin.mumla.Settings;
++import se.lublin.mumla.radio.RadioController;
+ import se.lublin.mumla.service.ipc.TalkBroadcastReceiver;
+ import se.lublin.mumla.util.HtmlUtils;
+ 
+@@ -116,6 +118,13 @@ public class MumlaService extends HumlaService implements
+ 
+     private BroadcastReceiver mTalkReceiver;
+ 
++    private static final boolean IS_RADIO = "p50pro".equals(BuildConfig.FLAVOR);
++    private static final long RECONNECT_WAKE_MS = 15 * 60 * 1000;
++    /** PTT key and channel knob. Null outside the radio flavor. */
++    private RadioController mRadio;
++    /** Keeps the CPU on while waiting to reconnect with the screen off. */
++    private PowerManager.WakeLock mReconnectLock;
++
+     private HumlaObserver mObserver = new HumlaObserver() {
+         @Override
+         public void onConnecting() {
+@@ -126,9 +135,14 @@ public class MumlaService extends HumlaService implements
+             }
+ 
+             final String tor = mSettings.isTorEnabled() ? " (Tor)" : "";
+-            mNotification = MumlaConnectionNotification.create(MumlaService.this,
+-                    getString(R.string.mumlaConnecting) + tor,
+-                    MumlaService.this);
++            if (mNotification == null) {
++                mNotification = MumlaConnectionNotification.create(MumlaService.this,
++                        getString(R.string.mumlaConnecting) + tor,
++                        MumlaService.this);
++            } else {
++                mNotification.setCustomContentText(getString(R.string.mumlaConnecting) + tor);
++                mNotification.setActionsShown(false);
++            }
+             mNotification.show();
+ 
+             mErrorShown = false;
+@@ -136,6 +150,10 @@ public class MumlaService extends HumlaService implements
+ 
+         @Override
+         public void onConnected() {
++            if (mRadio != null) {
++                releaseReconnectLock();
++                mRadio.onConnected();
++            }
+             if (mNotification != null) {
+                 final String tor = mSettings.isTorEnabled() ? " (Tor)" : "";
+                 mNotification.setCustomContentText(getString(R.string.connected) + tor);
+@@ -146,6 +164,19 @@ public class MumlaService extends HumlaService implements
+ 
+         @Override
+         public void onDisconnected(HumlaException e) {
++            if (mRadio != null) {
++                mRadio.onConnectionLost();
++                if (isReconnecting() && mNotification != null) {
++                    // Stay in the foreground. Android 12 does not let an app in the background
++                    // return to it, and would deny the microphone after reconnecting.
++                    mReconnectLock.acquire(RECONNECT_WAKE_MS);
++                    mNotification.setCustomContentText(getString(R.string.mumlaConnecting));
++                    mNotification.setActionsShown(false);
++                    mNotification.show();
++                    return;
++                }
++                releaseReconnectLock();
++            }
+             if (mNotification != null) {
+                 mNotification.hide();
+                 mNotification = null;
+@@ -263,6 +294,7 @@ public class MumlaService extends HumlaService implements
+ 
+         @Override
+         public void onPermissionDenied(String reason) {
++            if (mRadio != null) mRadio.onDenied();
+             if(mNotification != null && !mSuppressNotifications) {
+                 mNotification.show();
+             }
+@@ -316,6 +348,22 @@ public class MumlaService extends HumlaService implements
+             mTTS = new TextToSpeech(this, mTTSInitListener);
+ 
+         mTalkReceiver = new TalkBroadcastReceiver(this);
++
++        if (IS_RADIO) {
++            mReconnectLock = ((PowerManager) getSystemService(POWER_SERVICE))
++                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Mumla:Reconnect");
++            mReconnectLock.setReferenceCounted(false);
++            mRadio = new RadioController(this, this);
++            mRadio.start();
++        }
++    }
++
++    public RadioController getRadioController() {
++        return mRadio;
++    }
++
++    private void releaseReconnectLock() {
++        if (mReconnectLock.isHeld()) mReconnectLock.release();
+     }
+ 
+     @Override
+@@ -325,6 +373,11 @@ public class MumlaService extends HumlaService implements
+ 
+     @Override
+     public void onDestroy() {
++        if (mRadio != null) {
++            mRadio.stop();
++            mRadio = null;
++            releaseReconnectLock();
++        }
+         if (mNotification != null) {
+             mNotification.hide();
+             mNotification = null;
+@@ -567,6 +620,13 @@ public class MumlaService extends HumlaService implements
+             mReconnectNotification = null;
+         }
+         super.cancelReconnect();
++        if (mRadio != null) {
++            releaseReconnectLock();
++            if (mNotification != null && !isConnectionEstablished()) {
++                mNotification.hide();
++                mNotification = null;
++            }
++        }
+     }
+ 
+     @Override
+diff --git a/app/src/p50pro/AndroidManifest.xml b/app/src/p50pro/AndroidManifest.xml
+new file mode 100644
+index 0000000..51b4e27
+--- /dev/null
++++ b/app/src/p50pro/AndroidManifest.xml
+@@ -0,0 +1,41 @@
++<?xml version="1.0" encoding="utf-8"?>
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:tools="http://schemas.android.com/tools">
++
++    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
++
++    <application>
++        <activity
++            android:name=".radio.RadioActivity"
++            android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation|uiMode"
++            android:exported="true"
++            android:label="@string/app_name"
++            android:launchMode="singleTask"
++            android:screenOrientation="portrait"
++            android:showWhenLocked="true"
++            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
++            <intent-filter>
++                <action android:name="android.intent.action.MAIN" />
++                <category android:name="android.intent.category.LAUNCHER" />
++            </intent-filter>
++        </activity>
++
++        <activity
++            android:name=".app.MumlaActivity"
++            android:label="@string/app_name_full"
++            tools:replace="android:label" />
++
++        <receiver
++            android:name=".radio.BootReceiver"
++            android:exported="false">
++            <intent-filter>
++                <action android:name="android.intent.action.BOOT_COMPLETED" />
++            </intent-filter>
++        </receiver>
++
++        <provider
++            android:name="se.lublin.mumla.channel.ChannelSearchProvider"
++            android:authorities="se.lublin.mumla.p50pro.channel.ChannelSearchProvider"
++            android:exported="false" />
++    </application>
++</manifest>
+diff --git a/app/src/p50pro/java/se/lublin/mumla/app/StartupAction.java b/app/src/p50pro/java/se/lublin/mumla/app/StartupAction.java
+new file mode 100644
+index 0000000..2a0424a
+--- /dev/null
++++ b/app/src/p50pro/java/se/lublin/mumla/app/StartupAction.java
+@@ -0,0 +1,14 @@
++package se.lublin.mumla.app;
++
++import static se.lublin.mumla.app.DialogUtils.maybeShowNewsDialog;
++
++import android.app.Activity;
++
++import androidx.annotation.NonNull;
++
++public class StartupAction implements IStartupAction {
++    @Override
++    public void execute(@NonNull Activity activity) {
++        maybeShowNewsDialog(activity);
++    }
++}
+diff --git a/app/src/p50pro/res/values/strings_notranslate.xml b/app/src/p50pro/res/values/strings_notranslate.xml
+new file mode 100644
+index 0000000..0a67839
+--- /dev/null
++++ b/app/src/p50pro/res/values/strings_notranslate.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="app_name">Mumla P50 Pro</string>
++    <string name="app_name_full">Mumla P50 Pro (ajustes)</string>
++</resources>
+diff --git a/app/src/p50pro/res/xml/searchable.xml b/app/src/p50pro/res/xml/searchable.xml
+new file mode 100644
+index 0000000..05d5df6
+--- /dev/null
++++ b/app/src/p50pro/res/xml/searchable.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="utf-8"?>
++<searchable xmlns:android="http://schemas.android.com/apk/res/android"
++    android:label="@string/app_name"
++    android:hint="@string/searchHint"
++    android:searchSuggestAuthority="se.lublin.mumla.p50pro.channel.ChannelSearchProvider"
++    android:searchSuggestSelection=" ?"
++    android:searchSuggestThreshold="1"
++    android:searchSuggestIntentAction="android.intent.action.SEARCH"
++    android:inputType="textNoSuggestions"
++    android:imeOptions="actionNone">
++</searchable>
