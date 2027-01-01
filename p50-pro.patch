@@ -47,10 +47,10 @@ index 0000000..b477249
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioActivity.java b/app/src/main/java/se/lublin/mumla/radio/RadioActivity.java
 new file mode 100644
-index 0000000..d8e7123
+index 0000000..cac64ea
 --- /dev/null
 +++ b/app/src/main/java/se/lublin/mumla/radio/RadioActivity.java
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,668 @@
 +package se.lublin.mumla.radio;
 +
 +import android.Manifest;
@@ -73,6 +73,7 @@ index 0000000..d8e7123
 +import android.view.KeyEvent;
 +import android.view.View;
 +import android.view.ViewGroup;
++import android.view.WindowManager;
 +import android.widget.ArrayAdapter;
 +import android.widget.EditText;
 +import android.widget.FrameLayout;
@@ -84,6 +85,8 @@ index 0000000..d8e7123
 +
 +import androidx.preference.PreferenceManager;
 +
++import java.io.IOException;
++import java.net.InetAddress;
 +import java.security.KeyStore;
 +import java.security.MessageDigest;
 +import java.security.cert.X509Certificate;
@@ -128,6 +131,7 @@ index 0000000..d8e7123
 +    private boolean mStoppedByUser;
 +    private String mError;
 +    private AlertDialog mCertificateDialog;
++    private AlertDialog mSetupDialog;
 +
 +    private TextView mTitle;
 +    private TextView mStatus;
@@ -241,7 +245,7 @@ index 0000000..d8e7123
 +                != PackageManager.PERMISSION_GRANTED) {
 +            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_MIC);
 +        } else if (getServer() == null) {
-+            editServer();
++            setUpByWifi();
 +        }
 +    }
 +
@@ -254,6 +258,7 @@ index 0000000..d8e7123
 +
 +    @Override
 +    protected void onStop() {
++        if (mSetupDialog != null) mSetupDialog.dismiss();
 +        if (mService != null) {
 +            mRadio.setListener(null);
 +            mService.unregisterObserver(mObserver);
@@ -281,7 +286,7 @@ index 0000000..d8e7123
 +        super.onRequestPermissionsResult(code, permissions, results);
 +        if (code != REQUEST_MIC) return;
 +        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
-+            if (getServer() == null) editServer();
++            if (getServer() == null) setUpByWifi();
 +            else connect();
 +        } else {
 +            mError = "Falta el permiso del micrófono";
@@ -368,6 +373,16 @@ index 0000000..d8e7123
 +        if (key == RadioKeys.PTT || key == RadioKeys.KNOB_A || key == RadioKeys.KNOB_B) {
 +            return true;
 +        }
++        if (key == KeyEvent.KEYCODE_VOLUME_UP || key == KeyEvent.KEYCODE_VOLUME_DOWN) {
++            // Always the volume of the voices, also when nobody is talking.
++            if (event.getAction() == KeyEvent.ACTION_DOWN) {
++                getSystemService(AudioManager.class).adjustStreamVolume(AudioManager.STREAM_MUSIC,
++                        key == KeyEvent.KEYCODE_VOLUME_UP
++                                ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER,
++                        AudioManager.FLAG_SHOW_UI);
++            }
++            return true;
++        }
 +        boolean first = event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0;
 +        if (key == KeyEvent.KEYCODE_MENU || key == KeyEvent.KEYCODE_STAR) {
 +            if (first) showMenu();
@@ -380,7 +395,7 @@ index 0000000..d8e7123
 +        if ((key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER)
 +                && mService != null && !mService.isConnected()) {
 +            if (first) {
-+                if (getServer() == null) editServer();
++                if (getServer() == null) setUpByWifi();
 +                else connect();
 +            }
 +            return true;
@@ -402,7 +417,7 @@ index 0000000..d8e7123
 +        new AlertDialog.Builder(this)
 +                .setItems(items, (dialog, which) -> {
 +                    if (which == 0) {
-+                        editServer();
++                        setUpByWifi();
 +                    } else if (which == 1) {
 +                        if (active) disconnect();
 +                        else connect();
@@ -413,6 +428,59 @@ index 0000000..d8e7123
 +                    }
 +                })
 +                .show();
++    }
++
++    private void saveServer(String host, int port, String user, String password) {
++        Server old = getServer();
++        Server server = new Server(old == null ? -1 : old.getId(), host, host, port, user,
++                password);
++        if (old == null) mDatabase.addServer(server);
++        else mDatabase.updateServer(server);
++        mPrefs.edit().putLong(PREF_SERVER, server.getId()).apply();
++        connect();
++    }
++
++    /** Shows the address of a web form, to enter the server from a computer or phone. */
++    private void setUpByWifi() {
++        InetAddress address = SetupServer.findWifiAddress();
++        SetupServer setup = null;
++        if (address != null) {
++            setup = new SetupServer(address, (host, port, user, password) ->
++                    runOnUiThread(() -> {
++                        if (isDestroyed()) return;
++                        if (mSetupDialog != null) mSetupDialog.dismiss();
++                        saveServer(host, port, user, password);
++                    }));
++            try {
++                setup.start();
++            } catch (IOException e) {
++                setup.stop();
++                setup = null;
++            }
++        }
++        final SetupServer running = setup;
++        TextView message = text(18, Typeface.BOLD);
++        message.setPadding(dp(16), dp(12), dp(16), dp(4));
++        message.setTextColor(Color.WHITE);
++        message.setBackgroundColor(BG);
++        message.setText(running == null
++                ? "La radio no está en una WiFi.\n\nConéctala a la misma WiFi que tu PC o móvil."
++                : "En el PC o móvil, con la misma WiFi, abre:\n\n" + running.getUrl()
++                + "\n\nCódigo: " + running.getCode());
++        AlertDialog.Builder builder = new AlertDialog.Builder(this)
++                .setView(message)
++                .setPositiveButton("Escribir aquí", (dialog, which) -> editServer())
++                .setNegativeButton("Cerrar", null)
++                .setOnDismissListener(dialog -> {
++                    if (running != null) running.stop();
++                });
++        if (running == null) {
++            builder.setNeutralButton("WiFi", (dialog, which) -> startActivity(
++                    new Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)));
++        }
++        mSetupDialog = builder.create();
++        mSetupDialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
++        mSetupDialog.show();
 +    }
 +
 +    private void editServer() {
@@ -459,13 +527,8 @@ index 0000000..d8e7123
 +                user.setError("Falta el usuario");
 +                user.requestFocus();
 +            } else {
-+                Server server = new Server(old == null ? -1 : old.getId(), hostText, hostText,
-+                        portNumber, userText, password.getText().toString());
-+                if (old == null) mDatabase.addServer(server);
-+                else mDatabase.updateServer(server);
-+                mPrefs.edit().putLong(PREF_SERVER, server.getId()).apply();
 +                dialog.dismiss();
-+                connect();
++                saveServer(hostText, portNumber, userText, password.getText().toString());
 +            }
 +        });
 +    }
@@ -658,10 +721,10 @@ index 0000000..d8e7123
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioController.java b/app/src/main/java/se/lublin/mumla/radio/RadioController.java
 new file mode 100644
-index 0000000..b20bc8d
+index 0000000..531a572
 --- /dev/null
 +++ b/app/src/main/java/se/lublin/mumla/radio/RadioController.java
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,222 @@
 +package se.lublin.mumla.radio;
 +
 +import android.content.BroadcastReceiver;
@@ -670,6 +733,8 @@ index 0000000..b20bc8d
 +import android.content.IntentFilter;
 +import android.media.AudioManager;
 +import android.media.ToneGenerator;
++import android.media.session.MediaSession;
++import android.media.session.PlaybackState;
 +import android.os.Build;
 +import android.os.Handler;
 +import android.os.Looper;
@@ -700,6 +765,7 @@ index 0000000..b20bc8d
 +    private final Handler mHandler = new Handler(Looper.getMainLooper());
 +    private final Runnable mJoinPending = this::joinPending;
 +    private ToneGenerator mTones;
++    private MediaSession mSession;
 +    private Listener mListener;
 +    private boolean mPttHeld;
 +    private int mPendingChannel = -1;
@@ -716,6 +782,11 @@ index 0000000..b20bc8d
 +        } else {
 +            mContext.registerReceiver(this, filter);
 +        }
++        // Android only ties the volume keys to the voices while one is playing. An active session
++        // keeps them tied in the silences too, and with the screen off.
++        mSession = new MediaSession(mContext, "MumlaRadio");
++        mSession.setPlaybackState(new PlaybackState.Builder()
++                .setState(PlaybackState.STATE_PLAYING, 0, 1f).build());
 +        try {
 +            mTones = new ToneGenerator(AudioManager.STREAM_MUSIC, 80);
 +        } catch (RuntimeException e) {
@@ -726,6 +797,7 @@ index 0000000..b20bc8d
 +    public void stop() {
 +        mHandler.removeCallbacks(mJoinPending);
 +        mContext.unregisterReceiver(this);
++        mSession.release();
 +        if (mTones != null) {
 +            mTones.release();
 +            mTones = null;
@@ -847,11 +919,16 @@ index 0000000..b20bc8d
 +    }
 +
 +    public void onConnected() {
++        mSession.setActive(true);
 +        tone(ToneGenerator.TONE_PROP_ACK, 200);
 +        changed();
 +    }
 +
 +    public void onConnectionLost() {
++        mSession.setActive(false);
++        // Half duplex mutes the voices while talking. Undo it if the connection dropped then.
++        mContext.getSystemService(AudioManager.class).adjustStreamVolume(
++                AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
 +        mPendingChannel = -1;
 +        mHandler.removeCallbacks(mJoinPending);
 +        tone(ToneGenerator.TONE_PROP_NACK, 400);
@@ -889,6 +966,272 @@ index 0000000..751be13
 +    public static final int KNOB_B = 293;
 +
 +    private RadioKeys() {
++    }
++}
+diff --git a/app/src/main/java/se/lublin/mumla/radio/SetupServer.java b/app/src/main/java/se/lublin/mumla/radio/SetupServer.java
+new file mode 100644
+index 0000000..2c88fd5
+--- /dev/null
++++ b/app/src/main/java/se/lublin/mumla/radio/SetupServer.java
+@@ -0,0 +1,260 @@
++package se.lublin.mumla.radio;
++
++import java.io.BufferedInputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.Inet4Address;
++import java.net.InetAddress;
++import java.net.NetworkInterface;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.net.SocketException;
++import java.net.URLDecoder;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.SecureRandom;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.Locale;
++import java.util.Map;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.RejectedExecutionException;
++
++/**
++ * A small web form for entering the Mumble server from another device on the same Wi-Fi. It only
++ * listens on the Wi-Fi address, and only while the setup screen is open. Saving needs the code
++ * shown on the radio.
++ */
++public class SetupServer {
++    private static final int PORT = 8080;
++    private static final int MAX_BYTES = 8192;
++    private static final int MAX_WRONG_CODES = 10;
++
++    public interface Listener {
++        /** Called on a network thread with values that are already checked. */
++        void onServerEntered(String host, int port, String user, String password);
++    }
++
++    private final InetAddress mAddress;
++    private final Listener mListener;
++    private final String mCode =
++            String.format(Locale.ROOT, "%06d", new SecureRandom().nextInt(1000000));
++    private final ExecutorService mWorkers = Executors.newFixedThreadPool(4);
++    private ServerSocket mSocket;
++    private int mWrongCodes;
++    private boolean mDone;
++
++    public SetupServer(InetAddress address, Listener listener) {
++        mAddress = address;
++        mListener = listener;
++    }
++
++    /** @return the radio's IPv4 address on Wi-Fi, or null without Wi-Fi. */
++    public static InetAddress findWifiAddress() {
++        try {
++            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
++                if (!ni.getName().startsWith("wlan") || !ni.isUp()) continue;
++                for (InetAddress address : Collections.list(ni.getInetAddresses())) {
++                    if (address instanceof Inet4Address && !address.isLinkLocalAddress()) {
++                        return address;
++                    }
++                }
++            }
++        } catch (SocketException | NullPointerException e) {
++            // Handled as having no Wi-Fi.
++        }
++        return null;
++    }
++
++    public void start() throws IOException {
++        ServerSocket socket;
++        try {
++            socket = new ServerSocket(PORT, 8, mAddress);
++        } catch (IOException e) {
++            socket = new ServerSocket(0, 8, mAddress);
++        }
++        mSocket = socket;
++        final ServerSocket listening = socket;
++        new Thread(() -> {
++            while (!listening.isClosed()) {
++                try {
++                    Socket client = listening.accept();
++                    try {
++                        mWorkers.execute(() -> serve(client));
++                    } catch (RejectedExecutionException e) {
++                        client.close();
++                    }
++                } catch (IOException e) {
++                    // Closed by stop(), or a client that left.
++                }
++            }
++        }, "RadioSetup").start();
++    }
++
++    public void stop() {
++        try {
++            if (mSocket != null) mSocket.close();
++        } catch (IOException e) {
++            // Nothing left to close.
++        }
++        mWorkers.shutdown();
++    }
++
++    public String getUrl() {
++        return "http://" + mAddress.getHostAddress() + ":" + mSocket.getLocalPort();
++    }
++
++    public String getCode() {
++        return mCode;
++    }
++
++    private void serve(Socket client) {
++        try (Socket socket = client) {
++            socket.setSoTimeout(5000);
++            InputStream in = new BufferedInputStream(socket.getInputStream());
++            String request = readLine(in);
++            int length = 0;
++            int total = request.length();
++            for (String line = readLine(in); !line.isEmpty(); line = readLine(in)) {
++                total += line.length();
++                if (total > MAX_BYTES) throw new IOException("Headers too long");
++                if (line.toLowerCase(Locale.ROOT).startsWith("content-length:")) {
++                    length = Integer.parseInt(line.substring(15).trim());
++                }
++            }
++            OutputStream out = socket.getOutputStream();
++            if (request.startsWith("GET / ")) {
++                respond(out, "200 OK", form(new HashMap<>(), null));
++            } else if (request.startsWith("POST / ")) {
++                if (length < 0 || length > MAX_BYTES) throw new IOException("Body too long");
++                byte[] body = new byte[length];
++                int read = 0;
++                while (read < length) {
++                    int n = in.read(body, read, length - read);
++                    if (n < 0) throw new IOException("Body too short");
++                    read += n;
++                }
++                save(out, parse(new String(body, StandardCharsets.UTF_8)));
++            } else {
++                respond(out, "404 Not Found", page("<p>No encontrado</p>"));
++            }
++        } catch (IOException | IllegalArgumentException e) {
++            // A broken request. The client can try again.
++        }
++    }
++
++    private void save(OutputStream out, Map<String, String> values) throws IOException {
++        String host = value(values, "host").trim();
++        String user = value(values, "user").trim();
++        int port;
++        try {
++            port = Integer.parseInt(value(values, "port").trim());
++        } catch (NumberFormatException e) {
++            port = -1;
++        }
++        String error = null;
++        synchronized (this) {
++            if (mDone) {
++                error = "Ya se ha guardado. Para cambiarlo, abre otra vez Servidor en la radio.";
++            } else if (mWrongCodes >= MAX_WRONG_CODES) {
++                error = "Demasiados intentos. Cierra y abre otra vez Servidor en la radio.";
++            } else if (!MessageDigest.isEqual(mCode.getBytes(StandardCharsets.UTF_8),
++                    value(values, "code").trim().getBytes(StandardCharsets.UTF_8))) {
++                mWrongCodes++;
++                error = "El código no coincide con el de la radio.";
++            } else if (host.isEmpty() || host.contains(" ") || host.contains("/")) {
++                error = "Revisa el servidor: solo el nombre o la IP, sin barras ni espacios.";
++            } else if (port < 1 || port > 65535) {
++                error = "El puerto debe estar entre 1 y 65535.";
++            } else if (user.isEmpty()) {
++                error = "Falta el usuario.";
++            } else {
++                mDone = true;
++            }
++        }
++        if (error != null) {
++            respond(out, "400 Bad Request", form(values, error));
++            return;
++        }
++        respond(out, "200 OK", page("<h1>Guardado</h1><p>La radio se está conectando. "
++                + "Ya puedes cerrar esta página.</p>"));
++        mListener.onServerEntered(host, port, user, value(values, "password"));
++    }
++
++    private static String form(Map<String, String> values, String error) {
++        return page("<h1>Mumla P50 Pro</h1>"
++                + (error == null ? "" : "<p class=e role=alert>" + escape(error) + "</p>")
++                + "<form method=post action=/ autocomplete=off>"
++                + input("code", "Código que sale en la radio", "text", value(values, "code"),
++                "inputmode=numeric required")
++                + input("host", "Servidor", "text", value(values, "host"),
++                "autocapitalize=none required")
++                + input("port", "Puerto", "number",
++                values.containsKey("port") ? value(values, "port") : "64738",
++                "min=1 max=65535 required")
++                + input("user", "Usuario", "text", value(values, "user"),
++                "autocapitalize=none required")
++                + input("password", "Contraseña (vacía si no tiene)", "password", "", "")
++                + "<button>Guardar y conectar</button></form>");
++    }
++
++    private static String input(String name, String label, String type, String value,
++                                String extra) {
++        return "<label>" + label + "<input name=" + name + " type=" + type + " value=\""
++                + escape(value) + "\" " + extra + "></label>";
++    }
++
++    private static String page(String body) {
++        return "<!DOCTYPE html><html lang=es><meta charset=utf-8>"
++                + "<meta name=viewport content=\"width=device-width\"><title>Mumla P50 Pro</title>"
++                + "<style>:root{color-scheme:light dark}body{font:18px system-ui;max-width:420px;"
++                + "margin:24px auto;padding:0 16px}label{display:block;margin:0 0 16px}"
++                + "input,button{display:block;box-sizing:border-box;width:100%;font:inherit;"
++                + "padding:10px;margin-top:4px}.e{border:2px solid #c22;padding:10px}</style>"
++                + body + "</html>";
++    }
++
++    private static void respond(OutputStream out, String status, String html) throws IOException {
++        byte[] body = html.getBytes(StandardCharsets.UTF_8);
++        out.write(("HTTP/1.1 " + status + "\r\nContent-Type: text/html; charset=utf-8\r\n"
++                + "Content-Length: " + body.length + "\r\nCache-Control: no-store\r\n"
++                + "X-Frame-Options: DENY\r\nConnection: close\r\n\r\n")
++                .getBytes(StandardCharsets.US_ASCII));
++        out.write(body);
++        out.flush();
++    }
++
++    private static Map<String, String> parse(String body) throws IOException {
++        Map<String, String> values = new HashMap<>();
++        for (String pair : body.split("&")) {
++            int equals = pair.indexOf('=');
++            if (equals > 0) {
++                values.put(URLDecoder.decode(pair.substring(0, equals), "UTF-8"),
++                        URLDecoder.decode(pair.substring(equals + 1), "UTF-8"));
++            }
++        }
++        return values;
++    }
++
++    private static String value(Map<String, String> values, String key) {
++        String value = values.get(key);
++        return value == null ? "" : value;
++    }
++
++    private static String escape(String text) {
++        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
++                .replace("\"", "&quot;");
++    }
++
++    private static String readLine(InputStream in) throws IOException {
++        StringBuilder line = new StringBuilder();
++        for (int c = in.read(); c != '\n'; c = in.read()) {
++            if (c < 0) throw new IOException("Connection closed");
++            if (c != '\r') line.append((char) c);
++            if (line.length() > MAX_BYTES) throw new IOException("Line too long");
++        }
++        return line.toString();
 +    }
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/service/MumlaConnectionNotification.java b/app/src/main/java/se/lublin/mumla/service/MumlaConnectionNotification.java
