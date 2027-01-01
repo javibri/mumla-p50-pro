@@ -755,10 +755,10 @@ index 0000000..1f01d26
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioController.java b/app/src/main/java/se/lublin/mumla/radio/RadioController.java
 new file mode 100644
-index 0000000..ce3c4cc
+index 0000000..0832434
 --- /dev/null
 +++ b/app/src/main/java/se/lublin/mumla/radio/RadioController.java
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,289 @@
 +package se.lublin.mumla.radio;
 +
 +import android.content.BroadcastReceiver;
@@ -803,11 +803,11 @@ index 0000000..ce3c4cc
 +
 +    private final Context mContext;
 +    private final IMumlaService mService;
++    private final RadioLed mLed;
 +    private final Handler mHandler = new Handler(Looper.getMainLooper());
 +    private final Runnable mJoinPending = this::joinPending;
 +    private ToneGenerator mTones;
 +    private MediaSession mSession;
-+    private RadioLed mLed;
 +    private final Set<Integer> mSpeakers = new HashSet<>();
 +    private boolean mTransmitting;
 +    private int mTxCount;
@@ -841,9 +841,10 @@ index 0000000..ce3c4cc
 +    private boolean mPttHeld;
 +    private int mPendingChannel = -1;
 +
-+    public RadioController(Context context, IMumlaService service) {
++    public RadioController(Context context, IMumlaService service, RadioLed.Output light) {
 +        mContext = context;
 +        mService = service;
++        mLed = new RadioLed(context, light);
 +    }
 +
 +    public void start() {
@@ -853,7 +854,6 @@ index 0000000..ce3c4cc
 +        } else {
 +            mContext.registerReceiver(this, filter);
 +        }
-+        mLed = new RadioLed(mContext);
 +        mService.registerObserver(mObserver);
 +        // Android only ties the volume keys to the voices while one is playing. An active session
 +        // keeps them tied in the silences too, and with the screen off.
@@ -1025,7 +1025,8 @@ index 0000000..ce3c4cc
 +    }
 +
 +    public String describeLed() {
-+        return mLed.describe() + "\nVoces enviadas: " + mTxCount + "\nVoces recibidas: " + mRxCount;
++        return (mService.isConnected() ? "" : "CONÉCTATE PRIMERO\n") + mLed.describe()
++                + "\nVoces enviadas: " + mTxCount + "\nVoces recibidas: " + mRxCount;
 +    }
 +
 +    private void scheduleLed(long delay) {
@@ -1070,94 +1071,118 @@ index 0000000..751be13
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/radio/RadioLed.java b/app/src/main/java/se/lublin/mumla/radio/RadioLed.java
 new file mode 100644
-index 0000000..f0bc14b
+index 0000000..e2fa766
 --- /dev/null
 +++ b/app/src/main/java/se/lublin/mumla/radio/RadioLed.java
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,110 @@
 +package se.lublin.mumla.radio;
 +
 +import android.app.Notification;
 +import android.app.NotificationChannel;
 +import android.app.NotificationManager;
 +import android.content.Context;
-+import android.os.Build;
 +import android.os.Handler;
 +import android.os.Looper;
 +import android.service.notification.StatusBarNotification;
 +import android.util.Log;
 +
-+import se.lublin.mumla.R;
-+
 +/**
-+ * The radio's status LED. The P50 Pro firmware drives it from the light color of notifications in
-+ * a channel with this exact name, with its own color codes instead of ARGB (seen in logcat).
++ * The radio's status LED.
++ *
++ * The P50 Pro firmware lights it from notifications in one special channel, and takes the color
++ * from the notification, with codes of its own instead of ARGB. It also discards the ordinary
++ * notifications of most apps, without any error. The notification of a foreground service does
++ * get through, so that is the one that carries the light: see MumlaConnectionNotification.
 + */
 +public class RadioLed {
 +    public static final int OFF = 0;
 +    public static final int RED = 1;
 +    public static final int GREEN = 2;
 +
++    // Channel, id and timing of the notifications that are known to light the LED.
++    public static final String CHANNEL_ID = "led_notification_channel";
++    public static final int NOTIFICATION_ID = 5500;
++    private static final String CHANNEL_NAME = "led_notification";
++    private static final int ON_MS = 200;
++    private static final int OFF_MS = 500;
++
 +    private static final String TAG = "MumlaLed";
-+    private static final String CHANNEL = "led_notification_channel";
-+    private static final int NOTIFICATION_ID = 50;
 +    /** Android drops notification updates that come too fast, so the last one is repeated. */
 +    private static final long REPEAT_MS = 1500;
 +
++    public interface Output {
++        /** Puts the color in the notification of the foreground service, if it is shown. */
++        void onLightChanged(int color);
++    }
++
 +    private final Context mContext;
-+    private final NotificationManager mManager;
++    private final Output mOutput;
 +    private final Handler mHandler = new Handler(Looper.getMainLooper());
-+    private final Runnable mPost = this::post;
++    private final Runnable mSend = this::send;
 +    private int mColor = OFF;
 +
-+    public RadioLed(Context context) {
++    public RadioLed(Context context, Output output) {
 +        mContext = context;
-+        mManager = context.getSystemService(NotificationManager.class);
-+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-+            NotificationChannel channel = new NotificationChannel(CHANNEL, "led_notification",
-+                    NotificationManager.IMPORTANCE_DEFAULT);
-+            channel.enableLights(true);
-+            channel.enableVibration(false);
-+            // The sound stays at its default, as the firmware expects. It never plays it here.
-+            mManager.createNotificationChannel(channel);
-+        }
++        mOutput = output;
++    }
++
++    /** @return the channel that the firmware watches. It is silent. */
++    public static NotificationChannel createChannel() {
++        NotificationChannel channel = new NotificationChannel(CHANNEL_ID, CHANNEL_NAME,
++                NotificationManager.IMPORTANCE_DEFAULT);
++        channel.enableLights(true);
++        channel.enableVibration(false);
++        channel.setSound(null, null);
++        channel.setShowBadge(false);
++        return channel;
++    }
++
++    /**
++     * Adds the light to a finished notification. It cannot be done with NotificationCompat.Builder,
++     * which removes the light from every notification that has a channel.
++     */
++    @SuppressWarnings("deprecation")
++    public static void addLight(Notification notification, int color) {
++        notification.ledARGB = color;
++        notification.ledOnMS = ON_MS;
++        notification.ledOffMS = OFF_MS;
++        notification.flags |= Notification.FLAG_SHOW_LIGHTS;
 +    }
 +
 +    public void set(int color) {
 +        if (color == mColor) return;
 +        mColor = color;
-+        post();
-+        mHandler.removeCallbacks(mPost);
-+        mHandler.postDelayed(mPost, REPEAT_MS);
++        send();
++        mHandler.removeCallbacks(mSend);
++        mHandler.postDelayed(mSend, REPEAT_MS);
 +    }
 +
-+    /** @return what Android did with the last light command, for the diagnosis screen. */
-+    public String describe() {
-+        boolean active = false;
-+        for (StatusBarNotification posted : mManager.getActiveNotifications()) {
-+            if (posted.getId() == NOTIFICATION_ID) active = true;
-+        }
-+        return "Orden: " + (mColor == RED ? "roja" : mColor == GREEN ? "verde" : "apagada")
-+                + "\nAvisos permitidos: " + (mManager.areNotificationsEnabled() ? "sí" : "no")
-+                + "\nAviso activo: " + (active ? "sí" : "no");
++    private void send() {
++        Log.i(TAG, "light " + mColor);
++        mOutput.onLightChanged(mColor);
 +    }
 +
 +    public void release() {
-+        mHandler.removeCallbacks(mPost);
-+        mColor = OFF;
-+        post();
-+        mManager.cancel(NOTIFICATION_ID);
++        mHandler.removeCallbacks(mSend);
 +    }
 +
++    /** @return what Android did with the last light command, for the diagnosis screen. */
 +    @SuppressWarnings("deprecation")
-+    private void post() {
-+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-+        Log.i(TAG, "light " + mColor);
-+        mManager.notify(NOTIFICATION_ID, new Notification.Builder(mContext, CHANNEL)
-+                .setSmallIcon(R.drawable.ic_stat_notify)
-+                .setContentText("Luz de la radio")
-+                .setShowWhen(false)
-+                .setLights(mColor, 200, 500)
-+                .build());
++    public String describe() {
++        NotificationManager manager = mContext.getSystemService(NotificationManager.class);
++        String active = "no";
++        for (StatusBarNotification posted : manager.getActiveNotifications()) {
++            if (posted.getId() == NOTIFICATION_ID) {
++                active = "sí, " + name(posted.getNotification().ledARGB);
++            }
++        }
++        return "Orden: " + name(mColor)
++                + "\nAvisos permitidos: " + (manager.areNotificationsEnabled() ? "sí" : "no")
++                + "\nAviso activo: " + active;
++    }
++
++    private static String name(int color) {
++        return color == RED ? "roja" : color == GREEN ? "verde" : "apagada";
 +    }
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/radio/SetupServer.java b/app/src/main/java/se/lublin/mumla/radio/SetupServer.java
@@ -1427,10 +1452,14 @@ index 0000000..2c88fd5
 +    }
 +}
 diff --git a/app/src/main/java/se/lublin/mumla/service/MumlaConnectionNotification.java b/app/src/main/java/se/lublin/mumla/service/MumlaConnectionNotification.java
-index 037f80b..deda768 100644
+index 037f80b..37436e0 100644
 --- a/app/src/main/java/se/lublin/mumla/service/MumlaConnectionNotification.java
 +++ b/app/src/main/java/se/lublin/mumla/service/MumlaConnectionNotification.java
-@@ -35,9 +35,11 @@ import android.os.Build;
+@@ -32,19 +32,25 @@ import android.content.Context;
+ import android.content.Intent;
+ import android.content.IntentFilter;
+ import android.os.Build;
++import android.util.Log;
  
  import androidx.core.app.NotificationCompat;
  
@@ -1439,21 +1468,95 @@ index 037f80b..deda768 100644
  import se.lublin.mumla.app.DrawerAdapter;
  import se.lublin.mumla.app.MumlaActivity;
 +import se.lublin.mumla.radio.RadioActivity;
++import se.lublin.mumla.radio.RadioLed;
  
  /**
   * Wrapper to create Mumla notifications.
-@@ -176,7 +178,8 @@ public class MumlaConnectionNotification {
+  * Created by andrew on 08/08/14.
+  */
+ public class MumlaConnectionNotification {
+-    private static final int NOTIFICATION_ID = 1;
++    private static final String TAG = MumlaConnectionNotification.class.getName();
++    private static final boolean IS_RADIO = "p50pro".equals(BuildConfig.FLAVOR);
++    private static final int NOTIFICATION_ID = IS_RADIO ? RadioLed.NOTIFICATION_ID : 1;
+     private static final String BROADCAST_MUTE = "b_mute";
+     private static final String BROADCAST_DEAFEN = "b_deafen";
+     private static final String BROADCAST_OVERLAY = "b_overlay";
+@@ -53,6 +59,8 @@ public class MumlaConnectionNotification {
+     private OnActionListener mListener;
+     private String mCustomContentText;
+     private boolean mActionsShown;
++    private boolean mShown;
++    private int mLight = RadioLed.OFF;
+ 
+     private BroadcastReceiver mNotificationReceiver = new BroadcastReceiver() {
+         @Override
+@@ -98,6 +106,7 @@ public class MumlaConnectionNotification {
+      * Shows the notification and registers the notification action button receiver.
+      */
+     public void show() {
++        mShown = true;
+         createNotification();
+ 
+         IntentFilter filter = new IntentFilter();
+@@ -116,10 +125,26 @@ public class MumlaConnectionNotification {
+         }
+     }
+ 
++    /**
++     * Changes the color of the radio's status LED. Does nothing while the notification is hidden,
++     * because showing it again could turn the service into a foreground one from the background.
++     */
++    public void setLight(int light) {
++        mLight = light;
++        if (!mShown) return;
++        try {
++            createNotification();
++        } catch (IllegalStateException e) {
++            // Android refused the update. The light is not worth a crash.
++            Log.w(TAG, "light not updated: " + e);
++        }
++    }
++
+     /**
+      * Hides the notification and unregisters the action receiver.
+      */
+     public void hide() {
++        mShown = false;
+         try {
+             mService.unregisterReceiver(mNotificationReceiver);
+         } catch (IllegalArgumentException e) {
+@@ -139,6 +164,10 @@ public class MumlaConnectionNotification {
+             String channelName = mService.getString(R.string.connected);
+             NotificationChannel chan = new NotificationChannel(channelId, channelName,
+                     NotificationManager.IMPORTANCE_DEFAULT);
++            if (IS_RADIO) {
++                channelId = RadioLed.CHANNEL_ID;
++                chan = RadioLed.createChannel();
++            }
+             NotificationManager manager = mService.getSystemService(NotificationManager.class);
+             manager.createNotificationChannel(chan);
+         }
+@@ -176,7 +205,8 @@ public class MumlaConnectionNotification {
                              overlayIntent, FLAG_CANCEL_CURRENT | FLAG_IMMUTABLE));
          }
  
 -        Intent channelListIntent = new Intent(mService, MumlaActivity.class);
-+        Intent channelListIntent = new Intent(mService, "p50pro".equals(BuildConfig.FLAVOR)
++        Intent channelListIntent = new Intent(mService, IS_RADIO
 +                ? RadioActivity.class : MumlaActivity.class);
          channelListIntent.putExtra(MumlaActivity.EXTRA_DRAWER_FRAGMENT, DrawerAdapter.ITEM_SERVER);
          // FLAG_CANCEL_CURRENT ensures that the extra always gets sent.
          PendingIntent pendingIntent = PendingIntent.getActivity(mService, 0,
+@@ -184,6 +214,7 @@ public class MumlaConnectionNotification {
+         builder.setContentIntent(pendingIntent);
+ 
+         Notification notification = builder.build();
++        if (IS_RADIO) RadioLed.addLight(notification, mLight);
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+             mService.startForeground(NOTIFICATION_ID, notification, FOREGROUND_SERVICE_TYPE_MICROPHONE);
+         } else {
 diff --git a/app/src/main/java/se/lublin/mumla/service/MumlaService.java b/app/src/main/java/se/lublin/mumla/service/MumlaService.java
-index 13ac0cd..adc5c25 100644
+index 13ac0cd..5bcb0e9 100644
 --- a/app/src/main/java/se/lublin/mumla/service/MumlaService.java
 +++ b/app/src/main/java/se/lublin/mumla/service/MumlaService.java
 @@ -51,8 +51,10 @@ import se.lublin.humla.model.Message;
@@ -1538,7 +1641,7 @@ index 13ac0cd..adc5c25 100644
              if(mNotification != null && !mSuppressNotifications) {
                  mNotification.show();
              }
-@@ -316,6 +348,22 @@ public class MumlaService extends HumlaService implements
+@@ -316,6 +348,24 @@ public class MumlaService extends HumlaService implements
              mTTS = new TextToSpeech(this, mTTSInitListener);
  
          mTalkReceiver = new TalkBroadcastReceiver(this);
@@ -1547,7 +1650,9 @@ index 13ac0cd..adc5c25 100644
 +            mReconnectLock = ((PowerManager) getSystemService(POWER_SERVICE))
 +                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Mumla:Reconnect");
 +            mReconnectLock.setReferenceCounted(false);
-+            mRadio = new RadioController(this, this);
++            mRadio = new RadioController(this, this, color -> {
++                if (mNotification != null) mNotification.setLight(color);
++            });
 +            mRadio.start();
 +        }
 +    }
@@ -1561,7 +1666,7 @@ index 13ac0cd..adc5c25 100644
      }
  
      @Override
-@@ -325,6 +373,11 @@ public class MumlaService extends HumlaService implements
+@@ -325,6 +375,11 @@ public class MumlaService extends HumlaService implements
  
      @Override
      public void onDestroy() {
@@ -1573,7 +1678,7 @@ index 13ac0cd..adc5c25 100644
          if (mNotification != null) {
              mNotification.hide();
              mNotification = null;
-@@ -567,6 +620,13 @@ public class MumlaService extends HumlaService implements
+@@ -567,6 +622,13 @@ public class MumlaService extends HumlaService implements
              mReconnectNotification = null;
          }
          super.cancelReconnect();
