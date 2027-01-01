@@ -1,0 +1,51 @@
+name: Compilar Mumla P50 Pro
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: p50pro
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      # Same signing key in each build, so that a new APK installs over the old one.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: p50pro-debug-keystore
+      - name: Clave de firma
+        run: |
+          mkdir -p ~/.android
+          [ -f ~/.android/debug.keystore ] || keytool -genkeypair -keystore ~/.android/debug.keystore \
+            -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+      - name: Codigo de Mumla
+        run: |
+          git clone https://github.com/quite/mumla.git mumla
+          cd mumla
+          git checkout b352860188f2e0a7c0f2cc6d331c95aa782282cb
+          git submodule update --init --recursive
+          git apply --index ../p50pro/p50-pro.patch
+      - name: SDK de Android
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;25.1.8937393"
+      - name: Compilar
+        run: |
+          cd mumla
+          chmod +x gradlew libraries/humla/gradlew
+          (cd libraries/humla/libs/humla-spongycastle && ../../gradlew jar)
+          ./gradlew :app:assembleP50proDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mumla-p50-pro
+          path: mumla/app/build/outputs/apk/p50pro/debug/*.apk
+          if-no-files-found: error
